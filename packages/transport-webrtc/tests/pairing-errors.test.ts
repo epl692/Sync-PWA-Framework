@@ -1,7 +1,8 @@
 // T071: pairing codes and the pairing flow fail cleanly: typed errors, nothing half-open left behind.
 import { describe, expect, it } from 'vitest';
 import { MockRtc } from '@sync/testkit';
-import { PairingError, PairingLedger, decodePairing, encodePairing, type PairingPayload } from '../src/pairingCode';
+import { MAX_CODE_CHARS, MAX_PAYLOAD_BYTES, PairingError, PairingLedger, decodePairing, encodePairing, type PairingPayload } from '../src/pairingCode';
+import { b64urlEncode } from '@sync/core';
 import { createWebRtcTransport } from '../src/index';
 
 const payload = (over: Partial<PairingPayload> = {}): PairingPayload => ({
@@ -32,6 +33,40 @@ describe('pairing codes', () => {
     for (const bad of ['', 'hello', 'SP1.', 'SP1.!!!', code.slice(0, code.length - 8), typo, 'SP2.' + code.slice(4)]) {
       await expect(decodePairing(bad, 0), bad.slice(0, 12)).rejects.toMatchObject({ code: 'malformed' });
     }
+  });
+
+  it('refuses a code that inflates far beyond any real offer, without holding it all in memory', async () => {
+    // A hostile code that is short enough to paste (about 11 kB) but inflates to 8 MB of zeros.
+    const zeros = new Uint8Array(1024 * 1024);
+    const cs = new CompressionStream('deflate-raw');
+    const w = cs.writable.getWriter();
+    void (async () => {
+      for (let i = 0; i < 8; i++) await w.write(zeros);
+      await w.close();
+    })();
+    const packed = new Uint8Array(await new Response(cs.readable).arrayBuffer());
+    const code = 'SP1.' + b64urlEncode(Uint8Array.from([...packed, 0, 0, 0, 0]));
+    expect(code.length).toBeLessThan(MAX_CODE_CHARS); // short enough to pass the length check: the inflation limit is what stops it
+    expect(8 * zeros.length).toBeGreaterThan(MAX_PAYLOAD_BYTES * 100); // far past the limit
+    await expect(decodePairing(code, 0)).rejects.toMatchObject({ code: 'malformed', message: expect.stringMatching(/too large/) });
+  });
+
+  it('refuses a pasted text longer than any pairing code', async () => {
+    await expect(decodePairing('SP1.' + 'A'.repeat(MAX_CODE_CHARS), 0)).rejects.toMatchObject({ code: 'malformed', message: expect.stringMatching(/too long/) });
+  });
+
+  it('still accepts a payload at the size limit and rejects one just over it', async () => {
+    const base = payload();
+    const room = MAX_PAYLOAD_BYTES - JSON.stringify(base).length - 4;
+    const sizes = [room, room + 100];
+    const results = [];
+    for (const n of sizes) {
+      // incompressible filler so the code stays small enough to pass the length check only when it is genuinely small
+      const code = await encodePairing(payload({ sdp: base.sdp + 'x'.repeat(n) }));
+      results.push(await decodePairing(code, 0).then(() => 'ok', (e: PairingError) => e.message));
+    }
+    expect(results[0]).toBe('ok');
+    expect(results[1]).toMatch(/too large/);
   });
 
   it('rejects an expired code', async () => {

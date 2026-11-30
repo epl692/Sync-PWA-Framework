@@ -15,7 +15,7 @@ import { confirmOutbox } from '../store/outbox';
 import type { Held, SummaryCache } from '../store/summaries';
 import type { StorageAdapter } from '../storage/types';
 import type { CoreEvent, ResolvedConfig } from '../types';
-import { addRange, addValue, containsValue, countValues, diffIntervals, type Interval } from './intervals';
+import { addRange, addValue, containsValue, countValues, diffIntervals, intersectIntervals, type Interval } from './intervals';
 import { ANY_SPACE, decodeMessage, encodeMessage, PROTOCOL, splitPacketId, type Msg } from './messages';
 import type { PeerInfo, Transport } from './transport';
 
@@ -357,6 +357,16 @@ export class PeerSession {
   /** Send the requested packet ranges in bounded batches, yielding between batches. */
   private async sendRanges(space: string, ranges: Held): Promise<void> {
     const { packets: maxPackets, bytes: maxBytes } = this.env.cfg.batch;
+    // The peer chooses `ranges`: walk only what this device holds, never the span the peer names (a range of 2^40 would
+    // otherwise keep us reading storage for good).
+    const mine = await this.env.summaries.ensure(space);
+    const clamped: Held = {};
+    for (const [author, iv] of Object.entries(ranges)) {
+      if (!Object.hasOwn(mine, author)) continue;
+      const own = intersectIntervals(iv, mine[author]!);
+      if (own.length) clamped[author] = own;
+    }
+    ranges = clamped;
     const snap = await this.snapshotFor(space, ranges);
     let items: string[] = [];
     let ids: string[] = [];

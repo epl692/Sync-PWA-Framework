@@ -33,11 +33,41 @@ export class PairingError extends Error {
 
 const PREFIX = 'SP1.';
 
-async function pipe(bytes: Uint8Array, stream: { writable: WritableStream<Uint8Array>; readable: ReadableStream<Uint8Array> }) {
+/** The longest code accepted, in characters. A full offer with its candidates is well under 4,000. */
+export const MAX_CODE_CHARS = 16_384;
+/** The most a code may inflate to. A hostile code can claim a thousand times its own size; stop reading at this. */
+export const MAX_PAYLOAD_BYTES = 64 * 1024;
+
+class TooLarge extends Error {}
+
+async function pipe(
+  bytes: Uint8Array,
+  stream: { writable: WritableStream<Uint8Array>; readable: ReadableStream<Uint8Array> },
+  maxOut = Infinity,
+) {
   const w = stream.writable.getWriter();
   void w.write(bytes).catch(() => undefined);
   void w.close().catch(() => undefined);
-  return new Uint8Array(await new Response(stream.readable).arrayBuffer());
+  const reader = stream.readable.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxOut) {
+      await reader.cancel().catch(() => undefined);
+      throw new TooLarge();
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const c of chunks) {
+    out.set(c, at);
+    at += c.byteLength;
+  }
+  return out;
 }
 
 export async function encodePairing(p: PairingPayload): Promise<PairingCode> {
@@ -53,15 +83,16 @@ export async function encodePairing(p: PairingPayload): Promise<PairingCode> {
 export async function decodePairing(code: PairingCode, now: number): Promise<PairingPayload> {
   const text = code.trim();
   if (!text.startsWith(PREFIX)) throw new PairingError('malformed', 'not a pairing code');
+  if (text.length > MAX_CODE_CHARS) throw new PairingError('malformed', 'this is too long to be a pairing code');
   let json: Uint8Array;
   let expectCrc: number;
   try {
     const raw = b64urlDecode(text.slice(PREFIX.length));
     if (raw.length < 5) throw new Error('too short');
     expectCrc = new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getUint32(raw.length - 4);
-    json = await pipe(raw.subarray(0, raw.length - 4), new DecompressionStream('deflate-raw') as never);
-  } catch {
-    throw new PairingError('malformed', 'the pairing code is damaged or incomplete');
+    json = await pipe(raw.subarray(0, raw.length - 4), new DecompressionStream('deflate-raw') as never, MAX_PAYLOAD_BYTES);
+  } catch (e) {
+    throw new PairingError('malformed', e instanceof TooLarge ? 'this is too large to be a pairing code' : 'the pairing code is damaged or incomplete');
   }
   if (crc32(json) !== expectCrc) throw new PairingError('malformed', 'the pairing code has a typo or is incomplete');
   let p: PairingPayload;

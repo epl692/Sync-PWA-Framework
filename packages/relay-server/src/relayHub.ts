@@ -2,6 +2,11 @@
  * RelayHub: opaque store-and-forward for Data Packets. It speaks the sync protocol but never decodes
  * packet bodies, so it needs no keys and sees only envelope metadata (Principle V). State is in memory:
  * after a restart clients simply resend what the hub lacks.
+ *
+ * It holds many Spaces at once and stays inside a memory budget (`maxBytesPerSpace`, `maxTotalBytes`, `maxSpaces`). A Space
+ * that hits its own cap refuses further packets; when the whole budget is spent the least recently active Spaces are dropped,
+ * which is safe because the hub is a cache: devices still hold their data and resend it when they next compare summaries.
+ * Each peer is also rate limited (see `rateLimit.ts`).
  */
 
 import {
@@ -16,10 +21,12 @@ import {
   decodeMessage,
   diffIntervals,
   encodeMessage,
+  intersectIntervals,
   splitPacketId,
   type Held,
   type Msg,
 } from '@sync/core';
+import { DEFAULT_RATE, PeerRate, type RateLimitOptions } from './rateLimit';
 
 export interface RelayHubOptions {
   maxMessageBytes?: number;
@@ -27,44 +34,120 @@ export interface RelayHubOptions {
   batchPackets?: number;
   batchBytes?: number;
   deviceName?: string;
+  /** Spaces held at once. Beyond this the least recently active Space is dropped. Default 10,000. */
+  maxSpaces?: number;
+  /** Spaces one peer may declare. Default 256. */
+  maxSpacesPerPeer?: number;
+  /** Packets held for one Space; further packets are refused. Default 200,000. */
+  maxPacketsPerSpace?: number;
+  /** Bytes of packets held for one Space; further packets are refused. Default 256 MiB. */
+  maxBytesPerSpace?: number;
+  /** Bytes of packets held in all; beyond this the least recently active Spaces are dropped. Default 2 GiB. */
+  maxTotalBytes?: number;
+  /** Per-peer limits on what it sends. `false` turns them off. The defaults suit an internet-facing relay. */
+  rate?: RateLimitOptions | false;
+  /** The peer is sending faster than its limit: stop reading from it for `ms` (no message is lost). */
+  onThrottle?: (peerId: string, ms: number) => void;
+  /** The peer keeps sending far past its limit and its messages are being dropped: disconnect it. */
+  onAbuse?: (peerId: string) => void;
+  /** Clock, for tests. */
+  now?: () => number;
 }
 
 interface SpaceStore {
   held: Held;
   packets: Map<string, Uint8Array>;
+  bytes: number;
 }
 
 interface Peer {
   spaces: Set<string>;
   peerHeld: Map<string, Held>;
   dead: boolean;
+  rate: PeerRate | undefined;
 }
 
+const MiB = 1024 * 1024;
+
+/** An author-keyed map that inherits nothing, so no author name can collide with `constructor` or `__proto__`. */
+const newHeld = (): Held => Object.create(null) as Held;
+
 export class RelayHub {
+  /** In order of last activity, oldest first: re-inserting a Space moves it to the end. */
   private spaces = new Map<string, SpaceStore>();
+  private totalBytes = 0;
   private peers = new Map<string, Peer>();
   /** Binary lanes (spec 004, B-1): messages whose first byte is a registered magic bypass the sync protocol. */
   private lanes = new Map<number, (peerId: string, bytes: Uint8Array) => void>();
   private laneGone = new Set<(peerId: string) => void>();
-  private readonly o: Required<RelayHubOptions>;
+  private readonly o: Required<Omit<RelayHubOptions, 'rate' | 'onThrottle' | 'onAbuse'>> &
+    Pick<RelayHubOptions, 'onThrottle' | 'onAbuse'> & { rate: Required<RateLimitOptions> | undefined };
 
   constructor(
     private readonly send: (peerId: string, bytes: Uint8Array) => void,
     opts: RelayHubOptions = {},
   ) {
     this.o = {
-      maxMessageBytes: opts.maxMessageBytes ?? 4 * 1024 * 1024,
+      maxMessageBytes: opts.maxMessageBytes ?? 4 * MiB,
       maxEnvelopeBytes: opts.maxEnvelopeBytes ?? 256 * 1024,
       batchPackets: opts.batchPackets ?? 500,
-      batchBytes: opts.batchBytes ?? 1024 * 1024,
+      batchBytes: opts.batchBytes ?? MiB,
       deviceName: opts.deviceName ?? 'relay',
+      maxSpaces: opts.maxSpaces ?? 10_000,
+      maxSpacesPerPeer: opts.maxSpacesPerPeer ?? 256,
+      maxPacketsPerSpace: opts.maxPacketsPerSpace ?? 200_000,
+      maxBytesPerSpace: opts.maxBytesPerSpace ?? 256 * MiB,
+      maxTotalBytes: opts.maxTotalBytes ?? 2048 * MiB,
+      // an option left undefined (an unset environment variable, say) keeps its default
+      rate: opts.rate === false ? undefined : { ...DEFAULT_RATE, ...Object.fromEntries(Object.entries(opts.rate ?? {}).filter(([, v]) => v !== undefined)) },
+      onThrottle: opts.onThrottle,
+      onAbuse: opts.onAbuse,
+      now: opts.now ?? (() => Date.now()),
     };
   }
 
-  private store(space: string): SpaceStore {
+  // ---- Space storage ----
+
+  /** A Space's store, or undefined if the hub holds nothing for it. Never creates one: asking about a Space costs nothing. */
+  private peek(space: string): SpaceStore | undefined {
+    return this.spaces.get(space);
+  }
+
+  /** Mark a Space as just used, so the least recently used are the ones dropped under pressure. */
+  private touch(space: string, s: SpaceStore): void {
+    this.spaces.delete(space);
+    this.spaces.set(space, s);
+  }
+
+  private drop(space: string): void {
+    const s = this.spaces.get(space);
+    if (!s) return;
+    this.totalBytes -= s.bytes;
+    this.spaces.delete(space);
+  }
+
+  /** Drop the least recently active Spaces (never `keep`) until `ok` holds. False if it cannot be made to. */
+  private evictUntil(keep: string, ok: () => boolean): boolean {
+    for (const space of [...this.spaces.keys()]) {
+      if (ok()) return true;
+      if (space !== keep) this.drop(space);
+    }
+    return ok();
+  }
+
+  /** The store to write into for a Space, created on the first packet. Undefined if the budget cannot fit another Space. */
+  private storeForWrite(space: string): SpaceStore | undefined {
     let s = this.spaces.get(space);
-    if (!s) this.spaces.set(space, (s = { held: {}, packets: new Map() }));
+    if (s) return s;
+    if (!this.evictUntil(space, () => this.spaces.size < this.o.maxSpaces)) return undefined;
+    this.spaces.set(space, (s = { held: newHeld(), packets: new Map(), bytes: 0 }));
     return s;
+  }
+
+  /** Make room for `size` more bytes in `store`. False if the Space is at its own cap or the budget cannot be freed. */
+  private reserve(space: string, store: SpaceStore, size: number): boolean {
+    if (store.packets.size >= this.o.maxPacketsPerSpace || store.bytes + size > this.o.maxBytesPerSpace) return false;
+    return this.evictUntil(space, () => this.totalBytes + size <= this.o.maxTotalBytes);
   }
 
   private emit(peerId: string, m: Msg): void {
@@ -91,7 +174,7 @@ export class RelayHub {
   }
 
   onConnect(peerId: string): void {
-    this.peers.set(peerId, { spaces: new Set(), peerHeld: new Map(), dead: false });
+    this.peers.set(peerId, { spaces: new Set(), peerHeld: new Map(), dead: false, rate: this.o.rate && new PeerRate(this.o.rate, this.o.now()) });
     const lanes = [...this.lanes.keys()].sort((a, b) => a - b);
     this.emit(peerId, { t: 'hello', protocol: { ...PROTOCOL }, device: this.o.deviceName, spaces: [ANY_SPACE], relay: true, ...(lanes.length ? { lanes } : {}) });
   }
@@ -111,12 +194,24 @@ export class RelayHub {
       peers: this.peers.size,
       spaces: this.spaces.size,
       packets: [...this.spaces.values()].reduce((n, s) => n + s.packets.size, 0),
+      bytes: this.totalBytes,
     };
   }
 
   onMessage(peerId: string, bytes: Uint8Array): void {
     const peer = this.peers.get(peerId);
     if (!peer || peer.dead) return;
+    if (peer.rate) {
+      const v = peer.rate.admit(bytes.length, this.o.now());
+      if (!v.ok) {
+        if (v.abusive) {
+          peer.dead = true;
+          this.o.onAbuse?.(peerId);
+        }
+        return;
+      }
+      if (v.waitMs > 0) this.o.onThrottle?.(peerId, v.waitMs);
+    }
     if (bytes.length > 0 && bytes[0]! >= 0x80) {
       if (bytes.length <= this.o.maxMessageBytes) this.lanes.get(bytes[0]!)?.(peerId, bytes);
       return; // a lane message never reaches the sync decoder
@@ -135,19 +230,27 @@ export class RelayHub {
         }
         for (const space of m.spaces) {
           if (space === ANY_SPACE || peer.spaces.has(space)) continue;
+          if (peer.spaces.size >= this.o.maxSpacesPerPeer) {
+            this.emit(peerId, { t: 'error', code: 'too-many-spaces', message: `a device may sync at most ${this.o.maxSpacesPerPeer} Spaces through this relay`, fatal: false });
+            break;
+          }
           peer.spaces.add(space);
-          this.emit(peerId, { t: 'summary', space, held: structuredClone(this.store(space).held) });
+          this.emit(peerId, { t: 'summary', space, held: structuredClone(this.peek(space)?.held ?? {}) });
         }
         return;
       }
-      case 'summary':
+      case 'summary': {
         if (!peer.spaces.has(m.space)) return;
         peer.peerHeld.set(m.space, structuredClone(m.held));
-        this.pushMissing(peerId, peer, m.space, this.missing(m.space, m.held));
+        const store = this.peek(m.space);
+        if (store) this.pushMissing(peerId, peer, m.space, store, this.missing(store, m.held));
         return;
-      case 'want':
-        if (peer.spaces.has(m.space)) this.pushMissing(peerId, peer, m.space, m.ranges);
+      }
+      case 'want': {
+        const store = peer.spaces.has(m.space) ? this.peek(m.space) : undefined;
+        if (store) this.pushMissing(peerId, peer, m.space, store, m.ranges);
         return;
+      }
       case 'packets':
         this.onPackets(peerId, peer, m.space, m.items);
         return;
@@ -168,18 +271,21 @@ export class RelayHub {
     }
   }
 
-  private missing(space: string, theirs: Held): Held {
-    const mine = this.store(space).held;
+  private missing(store: SpaceStore, theirs: Held): Held {
     const out: Held = {};
-    for (const [author, iv] of Object.entries(mine)) {
-      const dd = diffIntervals(iv, theirs[author] ?? []);
+    for (const [author, iv] of Object.entries(store.held)) {
+      const dd = diffIntervals(iv, Object.hasOwn(theirs, author) ? theirs[author]! : []);
       if (dd.length) out[author] = dd;
     }
     return out;
   }
 
-  private pushMissing(peerId: string, peer: Peer, space: string, ranges: Held): void {
-    const store = this.store(space);
+  /**
+   * Send what the peer asked for. `ranges` comes from the peer and can name any span, so only what this Space really holds
+   * is walked: the work is bounded by the Space's size (itself capped), never by a number the peer chose.
+   */
+  private pushMissing(peerId: string, peer: Peer, space: string, store: SpaceStore, ranges: Held): void {
+    this.touch(space, store);
     let items: string[] = [];
     let ids: string[] = [];
     let size = 0;
@@ -192,7 +298,8 @@ export class RelayHub {
       size = 0;
     };
     for (const [author, iv] of Object.entries(ranges)) {
-      for (const [lo, hi] of iv) {
+      if (!Object.hasOwn(store.held, author)) continue;
+      for (const [lo, hi] of intersectIntervals(iv, store.held[author]!)) {
         for (let seq = lo; seq <= hi; seq++) {
           const id = `${author}:${seq}`;
           const raw = store.packets.get(id);
@@ -211,15 +318,15 @@ export class RelayHub {
   private markHeld(peer: Peer, space: string, id: string): void {
     const p = splitPacketId(id);
     if (!p) return;
-    const held = peer.peerHeld.get(space) ?? {};
+    const held = peer.peerHeld.get(space) ?? newHeld();
     held[p.author] = addValue(held[p.author] ?? [], p.seq);
     peer.peerHeld.set(space, held);
   }
 
   private onPackets(from: string, peer: Peer, space: string, items: string[]): void {
     if (!peer.spaces.has(space)) return;
-    const store = this.store(space);
     const accepted: string[] = [];
+    let refused = false;
     for (const item of items) {
       let raw: Uint8Array;
       let id: string;
@@ -234,11 +341,26 @@ export class RelayHub {
         if (!(e instanceof EnvelopeError) && !(e instanceof Error)) throw e;
         continue; // corrupt item: skip it, keep the rest of the batch
       }
+      let store = this.peek(space);
+      if (store && containsValue(store.held[author] ?? [], seq)) {
+        // duplicate: acked, not forwarded
+        this.markHeld(peer, space, id);
+        accepted.push(id);
+        continue;
+      }
+      store = store ?? this.storeForWrite(space);
+      if (!store || !this.reserve(space, store, raw.length)) {
+        refused = true; // over budget: not stored, so not acked and not forwarded
+        if (store && store.packets.size === 0) this.drop(space); // a Space created just now for a packet it cannot hold
+        continue;
+      }
       this.markHeld(peer, space, id);
       accepted.push(id);
-      if (containsValue(store.held[author] ?? [], seq)) continue; // duplicate: acked, not forwarded
       store.held[author] = addValue(store.held[author] ?? [], seq);
       store.packets.set(id, raw);
+      store.bytes += raw.length;
+      this.totalBytes += raw.length;
+      this.touch(space, store);
       for (const [otherId, other] of this.peers) {
         if (otherId === from || !other.spaces.has(space) || other.dead) continue;
         const known = other.peerHeld.get(space)?.[author] ?? [];
@@ -248,5 +370,6 @@ export class RelayHub {
       }
     }
     if (accepted.length) this.emit(from, { t: 'ack', space, ids: accepted });
+    if (refused) this.emit(from, { t: 'error', code: 'quota', message: 'the relay holds no more data for this Space right now', fatal: false });
   }
 }

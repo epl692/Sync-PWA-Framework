@@ -24,6 +24,7 @@ import type { RelayHub } from './relayHub';
 
 const LANE = 0xb1;
 const DAY = 24 * 60 * 60 * 1000;
+const GIB = 1024 ** 3;
 const MAX_PENDING_RANGES = 256;
 const MAX_PULLS_PER_PEER = 16;
 
@@ -32,9 +33,9 @@ export interface BlobRelayOptions {
   storage: BlobStorage;
   /** Largest single blob. Default 1 GiB. */
   maxBlobBytes?: number;
-  /** Cap on the ciphertext held for one Space. Default: none. */
+  /** Cap on the ciphertext held for one Space. Default 2 GiB. `Infinity` for none. */
   perSpaceBytes?: number;
-  /** Cap on all ciphertext held. Default: none. */
+  /** Cap on all ciphertext held; the least recently used blobs go first when it is reached. Default 20 GiB. `Infinity` for none. */
   totalBytes?: number;
   /** A blob nobody has asked for or offered for this long is deleted. Default 90 days. */
   ttlMs?: number;
@@ -75,8 +76,8 @@ export class BlobRelay {
     this.o = {
       storage: opts.storage,
       maxBlobBytes: opts.maxBlobBytes ?? 1024 ** 3,
-      perSpaceBytes: opts.perSpaceBytes ?? Infinity,
-      totalBytes: opts.totalBytes ?? Infinity,
+      perSpaceBytes: opts.perSpaceBytes ?? 2 * GIB,
+      totalBytes: opts.totalBytes ?? 20 * GIB,
       ttlMs: opts.ttlMs ?? 90 * DAY,
       authorize: opts.authorize,
       window: opts.window ?? 8,

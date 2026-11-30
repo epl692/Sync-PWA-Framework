@@ -66,3 +66,33 @@ export function diffIntervals(a: readonly Interval[], b: readonly Interval[]): I
   }
   return out;
 }
+
+/** Sort and merge overlapping or adjacent ranges: the same set of values, as the canonical interval list. O(n log n). */
+export function normalizeIntervals(iv: readonly Interval[]): Interval[] {
+  const sorted = iv.map(([a, b]): Interval => [a, b]).sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+  const out: Interval[] = [];
+  for (const [lo, hi] of sorted) {
+    const last = out[out.length - 1];
+    if (last && lo <= last[1] + 1) last[1] = Math.max(last[1], hi);
+    else out.push([lo, hi]);
+  }
+  return out;
+}
+
+/**
+ * The values in both `a` and `b`. `a` may be untrusted (any order, overlapping, huge): the result is normalised and never
+ * larger than `b`, so a caller that walks it does work proportional to what `b` really holds, not to what `a` claims.
+ */
+export function intersectIntervals(a: readonly Interval[], b: readonly Interval[]): Interval[] {
+  const x = normalizeIntervals(a);
+  const y = normalizeIntervals(b);
+  const out: Interval[] = [];
+  for (let i = 0, j = 0; i < x.length && j < y.length; ) {
+    const lo = Math.max(x[i]![0], y[j]![0]);
+    const hi = Math.min(x[i]![1], y[j]![1]);
+    if (lo <= hi) out.push([lo, hi]);
+    if (x[i]![1] < y[j]![1]) i++;
+    else j++;
+  }
+  return out;
+}
