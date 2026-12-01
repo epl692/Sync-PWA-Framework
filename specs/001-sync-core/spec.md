@@ -145,7 +145,8 @@ The packet log supports undo and catching up peers. After a retention window, ol
 - **FR-005**: Local and remote changes MUST be applied through the same packet-apply path, including validators.
 - **FR-006**: Packet application MUST be idempotent and order-independent.
 - **FR-007**: Concurrent field changes MUST resolve by per-field last-writer-wins, ordered by a hybrid logical clock with a deterministic tiebreaker (device ID).
-- **FR-008**: Clocks from packets too far in the future (configurable bound) MUST NOT advance the local clock beyond that bound.
+- **FR-008**: Clocks from packets too far in the future (configurable bound, `maxDriftMs`, default 5 minutes) MUST NOT advance the local clock beyond that bound.
+- **FR-008a**: A packet dated further ahead than a second configurable bound (`maxFutureMs`, default 7 days) MUST be stored, counted as held and relayed, but MUST NOT be applied until its clock is within that bound; it MUST then be applied without any action by the user. Devices whose clocks differ by up to the bound therefore apply every packet at once and converge as before, and a packet with an absurd clock cannot take a field out of reach of every later edit.
 - **FR-009**: Packets for unknown types or newer format versions MUST be stored and relayed, not discarded.
 - **FR-010**: The Framework MUST provide packet validator and payload codec extension points used on both send and apply.
 - **FR-020**: If no payload codec is registered, local writes MUST fail with a clear error. The Framework never sends or stores unencoded data.
@@ -185,7 +186,7 @@ The packet log supports undo and catching up peers. After a retention window, ol
 - **SC-001**: 100% of CRUD operations succeed with all transports disconnected and survive app restart.
 - **SC-002**: Local edits appear in live queries in under 50 ms on a mid-range phone (approximated in tests by the reference profile: 4x CPU slowdown).
 - **SC-003**: A remote edit appears on another online device within 1 second (p95) on the reference network profile (50 ms round trip, 1% packet loss).
-- **SC-004**: In randomized partition tests (≥10,000 runs, random edits and delivery orders, skewed clocks), 100% of runs end with identical state hashes on all peers.
+- **SC-004**: In randomized partition tests (≥10,000 runs, random edits and delivery orders, skewed clocks, including a device years ahead), 100% of runs end with identical state hashes on all peers once every device's clock has reached the latest packet's (a packet beyond `maxFutureMs` waits until then, FR-008a).
 - **SC-005**: A new transport that passes the contract suite works without modifying core code.
 - **SC-006**: After compaction, local storage for a Space with 100k historical packets drops by at least 80% with no state change.
 

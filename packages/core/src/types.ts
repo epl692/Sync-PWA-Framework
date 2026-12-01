@@ -78,6 +78,11 @@ export interface Config {
   deviceId?: DeviceId;
   retentionWindowMs?: number;
   maxDriftMs?: number;
+  /**
+   * A remote packet dated further ahead than this (default 7 days) is stored and counted as held but not applied until its time
+   * comes. Separate from `maxDriftMs`, which only limits how far a remote clock may move the local one.
+   */
+  maxFutureMs?: number;
   relay?: boolean | Record<SpaceId, boolean>;
   batch?: { packets?: number; bytes?: number };
   confirmThreshold?: number;
@@ -99,6 +104,7 @@ export interface ResolvedConfig {
   deviceId?: DeviceId;
   retentionWindowMs: number;
   maxDriftMs: number;
+  maxFutureMs: number;
   relay: boolean | Record<SpaceId, boolean>;
   batch: { packets: number; bytes: number };
   confirmThreshold: number;
@@ -117,6 +123,7 @@ export function resolveConfig(c: Config): ResolvedConfig {
     deviceId: c.deviceId,
     retentionWindowMs: c.retentionWindowMs ?? 30 * DAY_MS,
     maxDriftMs: c.maxDriftMs ?? 5 * 60 * 1000,
+    maxFutureMs: c.maxFutureMs ?? 7 * DAY_MS,
     relay: c.relay ?? true,
     batch: { packets: c.batch?.packets ?? 500, bytes: c.batch?.bytes ?? 1024 * 1024 },
     confirmThreshold: c.confirmThreshold ?? 1,

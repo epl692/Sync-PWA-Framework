@@ -134,6 +134,11 @@ export async function runScenario(
   }
   const everyone = cores.map((_, i) => i);
   await exchange(cores, everyone, rnd);
+  // A packet dated more than `maxFutureMs` ahead of a device waits there (FR-008a). Let time pass until every clock has
+  // reached the latest packet's, and apply what was waiting: all devices must then hold the same state.
+  const latest = BASE_TIME + t + Math.max(...sc.skewMs);
+  clocks.forEach((c) => c.set(latest));
+  for (const c of cores) await c.core.revalidate();
   const hashes = await Promise.all(cores.map((c) => c.core.stateHash(SPACE)));
   await exchange(cores, everyone, rnd);
   const rehashed = await Promise.all(cores.map((c) => c.core.stateHash(SPACE)));

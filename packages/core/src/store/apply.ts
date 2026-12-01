@@ -4,7 +4,7 @@
  * outbox entry and device state.
  */
 
-import { HLC } from '../clock/hlc';
+import { HLC, parseClock } from '../clock/hlc';
 import { Emitter } from '../events';
 import type { Extensions } from '../extension/registry';
 import type { Change, QueryEngine } from '../query/engine';
@@ -20,6 +20,11 @@ import { mergeIntervals } from '../sync/intervals';
 import { joinObjects, mergeInto, toSyncable, type StoredObject } from './objects';
 import { addOutbox, newOutboxEntry } from './outbox';
 import { SummaryCache, type SummaryRecord } from './summaries';
+
+/** Why a packet is parked while its clock is further ahead than `maxFutureMs`. */
+const FUTURE_CLOCK = 'future-clock';
+/** setTimeout's ceiling is 2^31 - 1 ms; stay under it. */
+const MAX_TIMER_MS = 2_000_000_000;
 
 const ctxOf = (env: DataPacketEnvelope) => ({
   space: env.space,
@@ -257,6 +262,10 @@ export class Applier {
                 reason = reason ?? 'validator-deferred';
               }
             }
+            if (status === 'applied' && this.isFuture(env)) {
+              status = 'parked';
+              reason = FUTURE_CLOCK;
+            }
             if (status === 'applied' && body) objs.set(body.obj, mergeInto(objs.get(body.obj), body, env).obj);
             else if (status === 'applied') status = 'parked';
           }
@@ -330,6 +339,9 @@ export class Applier {
     const verdict = await d.ext.validate('apply', env, body, { now: d.cfg.now, existing, raw: decoded.raw, source });
     if (verdict.verdict === 'reject') return this.reject(env, verdict.reason);
     if (verdict.verdict === 'defer') parkReason ??= 'validator-deferred';
+    // A remote packet dated beyond now + maxFutureMs would win every last-writer-wins race for good, so it waits, stored and
+    // counted as held, until its time comes. Every device applies it then, so they still agree.
+    if (!local && !parkReason && this.isFuture(env)) parkReason = FUTURE_CLOCK;
 
     if (!local && !reapply) {
       const prevMax = d.summaries.maxSeq(env.space, env.author);
@@ -360,6 +372,55 @@ export class Applier {
   }
 
   private parked: Map<string, number> | undefined;
+
+  // ---- packets dated too far ahead ----
+
+  private futureTimer: ReturnType<typeof setTimeout> | undefined;
+  private futureDue = Infinity;
+
+  /** True when the packet's clock is further ahead than this device tolerates (and arms the wake-up that retries it). */
+  private isFuture(env: DataPacketEnvelope): boolean {
+    const wall = parseClock(env.clock)?.wall;
+    if (wall === undefined) return false;
+    const due = wall - this.d.cfg.maxFutureMs; // the moment it stops being too far ahead
+    if (due <= this.d.cfg.now()) return false;
+    this.armFuture(due);
+    return true;
+  }
+
+  private armFuture(due: number): void {
+    if (due >= this.futureDue) return; // an earlier wake-up is already set
+    this.futureDue = due;
+    clearTimeout(this.futureTimer);
+    const delay = Math.min(Math.max(due - this.d.cfg.now(), 1000), MAX_TIMER_MS);
+    const t = setTimeout(() => {
+      this.futureTimer = undefined;
+      this.futureDue = Infinity;
+      // anything still too far ahead re-arms itself while it is retried
+      void this.revalidate().catch(() => undefined);
+    }, delay);
+    (t as { unref?: () => void }).unref?.();
+    this.futureTimer = t;
+  }
+
+  /** After a restart: find packets still waiting for their time and set the wake-up for the earliest. */
+  async resumeFuture(): Promise<void> {
+    let earliest = Infinity;
+    await this.d.storage.transaction(['packets'], 'readonly', async (tx) => {
+      for await (const { value } of tx.scan<PacketRecord>('packets')) {
+        if (value.status !== 'parked' || value.reason !== FUTURE_CLOCK) continue;
+        const wall = parseClock(value.clock)?.wall;
+        if (wall !== undefined) earliest = Math.min(earliest, wall - this.d.cfg.maxFutureMs);
+      }
+    });
+    if (earliest !== Infinity) this.armFuture(earliest);
+  }
+
+  stopFuture(): void {
+    clearTimeout(this.futureTimer);
+    this.futureTimer = undefined;
+    this.futureDue = Infinity;
+  }
 
   private async parkedCounts(): Promise<Map<string, number>> {
     if (this.parked) return this.parked;
