@@ -66,8 +66,9 @@ export function decodeEnvelope(raw: Uint8Array, maxBytes?: number): DecodedEnvel
   }
   if (typeof o !== 'object' || o === null || Array.isArray(o)) bad('envelope is not an object');
   if (!Number.isInteger(o.v) || o.v < 1) bad('invalid version');
-  if (typeof o.author !== 'string' || !ID_PART_RE.test(o.author)) bad('invalid author');
-  if (!Number.isInteger(o.seq) || o.seq < 1) bad('invalid seq');
+  // an author named like an inherited property ("constructor", "__proto__") would break every map keyed by author
+  if (typeof o.author !== 'string' || !ID_PART_RE.test(o.author) || o.author in Object.prototype) bad('invalid author');
+  if (!Number.isInteger(o.seq) || o.seq < 1 || o.seq > 2 ** 40) bad('invalid seq');
   if (typeof o.space !== 'string' || o.space === '') bad('invalid space');
   if (o.id !== `${o.author}:${o.seq}`) bad('id must equal author:seq');
 

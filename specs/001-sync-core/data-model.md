@@ -138,6 +138,7 @@ idle → connecting → handshake(hello) → summary exchange → streaming(want
 |---|---|
 | Envelope must parse, `id == author:seq`, `clock` well-formed, else reject | FR-004 |
 | Clock bound: remote clock never advances local HLC beyond `now + maxDrift` | FR-008 |
+| Packet dated beyond `now + maxFutureMs`: park (`reason = future-clock`), store, count as held, relay; apply when the clock is within the limit | FR-008a |
 | Unknown codec, version or type: park, store, relay | FR-009 |
 | Delete packets carry no fields | FR-011 |
 | Tombstones are never purged inside the retention window | FR-011 |
@@ -147,7 +148,7 @@ idle → connecting → handshake(hello) → summary exchange → streaming(want
 
 ## Defaults (configurable)
 
-`retentionWindowDays = 30`, `maxDriftMs = 300000`, `relay = true`, `batchPackets = 500`, `batchBytes = 1 MB`, `confirmThreshold = 1`.
+`retentionWindowDays = 30`, `maxDriftMs = 300000`, `maxFutureMs = 604800000` (7 days), `relay = true`, `batchPackets = 500`, `batchBytes = 1 MB`, `confirmThreshold = 1`.
 
 ## Limits (configurable, `Config.limits`)
 

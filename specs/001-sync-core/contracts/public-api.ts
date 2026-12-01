@@ -68,7 +68,8 @@ export interface Config {
   storage: StorageAdapter;
   deviceId?: DeviceId;
   retentionWindowMs?: number; // default 30 days
-  maxDriftMs?: number;        // default 5 minutes
+  maxDriftMs?: number;        // default 5 minutes: how far a remote clock may move the local one
+  maxFutureMs?: number;       // default 7 days: a remote packet dated further ahead is parked until its time comes (FR-008a)
   relay?: boolean | Record<SpaceId, boolean>; // default true
   batch?: { packets?: number; bytes?: number };
   confirmThreshold?: number;  // default 1

@@ -57,3 +57,72 @@ describe('clock drift bound (FR-008)', () => {
     expect(results.size).toBe(1);
   });
 });
+
+const DAY = 24 * HOUR;
+const YEAR_9999 = 253_402_300_799_000;
+
+describe('packets dated beyond maxFutureMs (default 7 days)', () => {
+  it('applies a packet up to 7 days ahead and parks one beyond it', async () => {
+    const t = await createTestCore();
+    const within = await remoteEnvelope({ obj: 'a', op: 'create', type: 't', fields: { x: 1 } }, { author: 'AUTHFUTURE', seq: 1, wall: t.clock.now() + 7 * DAY - 1000 });
+    const beyond = await remoteEnvelope({ obj: 'b', op: 'create', type: 't', fields: { x: 2 } }, { author: 'AUTHFUTURE', seq: 2, wall: t.clock.now() + 7 * DAY + 1000 });
+    expect((await t.core.ingest(within.raw, 'p')).status).toBe('applied');
+    expect(await t.core.ingest(beyond.raw, 'p')).toMatchObject({ status: 'parked', reason: 'future-clock' });
+    expect(await t.core.get('b')).toBeUndefined();
+    expect(await t.core.held('s1')).toEqual({ AUTHFUTURE: [[1, 2]] }); // both are held, so peers do not send either again
+  });
+
+  it('honours a configured limit', async () => {
+    const t = await createTestCore({ maxFutureMs: HOUR });
+    const env = await remoteEnvelope({ obj: 'a', op: 'create', type: 't', fields: { x: 1 } }, { author: 'AUTHFUTURE', seq: 1, wall: t.clock.now() + 2 * HOUR });
+    expect((await t.core.ingest(env.raw, 'p')).status).toBe('parked');
+  });
+
+  it('applies the parked packet once its time has come', async () => {
+    const t = await createTestCore();
+    const env = await remoteEnvelope({ obj: 'far', op: 'create', type: 't', fields: { x: 1 } }, { author: 'AUTHFUTURE', seq: 1, wall: t.clock.now() + 30 * DAY });
+    await t.core.ingest(env.raw, 'p');
+    t.clock.set(t.clock.now() + 23 * DAY - 1); // one millisecond short of 7 days before it
+    expect(await t.core.revalidate()).toEqual({ applied: 0, stillParked: 1 });
+    t.clock.set(t.clock.now() + 1);
+    expect(await t.core.revalidate()).toEqual({ applied: 1, stillParked: 0 });
+    expect((await t.core.get('far'))!.fields.x).toBe(1);
+  });
+
+  it('retries by itself when the time comes, and keeps the packet parked across a restart', async () => {
+    const t = await createTestCore({ maxFutureMs: 300_000 });
+    const soon = await remoteEnvelope({ obj: 'far', op: 'create', type: 't', fields: { x: 1 } }, { author: 'AUTHFUTURE', seq: 1, wall: t.clock.now() + 300_000 + 1500 });
+    await t.core.ingest(soon.raw, 'p');
+    expect(await t.core.get('far')).toBeUndefined();
+    t.clock.set(t.clock.now() + 2000); // now acceptable; the wake-up (about 1.5 s) applies it
+    await waitFor(async () => (await t.core.get('far'))?.fields.x === 1, 5000, 'the parked packet to apply itself');
+
+    const later = await remoteEnvelope({ obj: 'far2', op: 'create', type: 't', fields: { x: 2 } }, { author: 'AUTHFUTURE', seq: 2, wall: t.clock.now() + HOUR });
+    await t.core.ingest(later.raw, 'p');
+    const reopened = await t.reopen();
+    expect(await reopened.get('far2')).toBeUndefined();
+    t.clock.set(t.clock.now() + HOUR);
+    await reopened.revalidate();
+    expect((await reopened.get('far2'))!.fields.x).toBe(2);
+  });
+
+  it('does not let a packet dated centuries ahead pin a field', async () => {
+    const t = await createTestCore();
+    const o = await t.core.create('s1', 't', { x: 'mine' });
+    const pin = await remoteEnvelope({ obj: o.id, op: 'update', type: 't', fields: { x: 'pinned' } }, { author: 'EVILDEVICE', seq: 1, wall: YEAR_9999 });
+    expect((await t.core.ingest(pin.raw, 'p')).status).toBe('parked');
+    expect((await t.core.get(o.id))!.fields.x).toBe('mine'); // not even a concurrent edit loses to it
+    await t.core.update(o.id, { x: 'newer' });
+    t.clock.set(t.clock.now() + 365 * DAY);
+    await t.core.revalidate();
+    expect((await t.core.get(o.id))!.fields.x).toBe('newer');
+  });
+
+  it('is rebuilt the same way: a rebuild does not apply a packet that is still too far ahead', async () => {
+    const t = await createTestCore();
+    const env = await remoteEnvelope({ obj: 'far', op: 'create', type: 't', fields: { x: 1 } }, { author: 'AUTHFUTURE', seq: 1, wall: t.clock.now() + 30 * DAY });
+    await t.core.ingest(env.raw, 'p');
+    await t.core.rebuildSpace('s1');
+    expect(await t.core.get('far')).toBeUndefined();
+  });
+});

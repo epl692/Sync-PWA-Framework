@@ -9,14 +9,30 @@ const YEAR = 365 * 24 * HOUR;
 describe('edge cases', () => {
   it('a device with a badly wrong clock does not win forever', async () => {
     const p = await createPeers(['ahead', 'right'], { spaces: ['s1'] });
-    // "ahead" authors an edit stamped three years in the future
-    const skewed = await remoteEnvelope({ obj: 'o1', op: 'create', type: 't', fields: { v: 'from the future' } }, { author: 'AHEADDEVICE', seq: 1, wall: p.peers.right!.clock.now() + 3 * YEAR });
+    // "ahead" authors an edit stamped three days in the future: far past the 5-minute drift bound, inside the 7-day tolerance
+    const skewed = await remoteEnvelope({ obj: 'o1', op: 'create', type: 't', fields: { v: 'from the future' } }, { author: 'AHEADDEVICE', seq: 1, wall: p.peers.right!.clock.now() + 3 * 24 * 3_600_000 });
     await p.core('ahead').ingest(skewed.raw, 'x');
     p.link('ahead', 'right');
     await p.converged('s1');
     await p.core('right').update('o1', { v: 'corrected' });
     await p.converged('s1');
     expect((await p.core('ahead').get('o1'))!.fields.v).toBe('corrected');
+  });
+
+  it('a packet dated years ahead is held and relayed but not applied anywhere until its time comes', async () => {
+    const p = await createPeers(['ahead', 'right'], { spaces: ['s1'] });
+    const skewed = await remoteEnvelope({ obj: 'o1', op: 'create', type: 't', fields: { v: 'from the future' } }, { author: 'AHEADDEVICE', seq: 1, wall: p.peers.right!.clock.now() + 3 * YEAR });
+    await p.core('ahead').ingest(skewed.raw, 'x');
+    p.link('ahead', 'right');
+    await waitFor(async () => Object.keys(await p.core('right').held('s1')).length > 0, 5000, 'the packet to reach the other device');
+    expect(await p.core('right').held('s1')).toEqual({ AHEADDEVICE: [[1, 1]] }); // held there too, so it is not sent again
+    expect(await p.core('ahead').get('o1')).toBeUndefined();
+    expect(await p.core('right').get('o1')).toBeUndefined();
+
+    for (const n of ['ahead', 'right']) p.peers[n]!.clock.set(p.peers[n]!.clock.now() + 3 * YEAR);
+    for (const n of ['ahead', 'right']) await p.core(n).revalidate();
+    expect((await p.core('ahead').get('o1'))!.fields.v).toBe('from the future');
+    expect((await p.core('right').get('o1'))!.fields.v).toBe('from the future');
   });
 
   it('stores and relays a packet of an unknown type and a newer format across a chain of devices', async () => {

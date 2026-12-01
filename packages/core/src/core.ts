@@ -276,6 +276,13 @@ export async function createSyncCore(config: Config): Promise<SyncCore> {
     (every as { unref?: () => void }).unref?.();
     timers.push(first, every);
   }
-  const stopTimers = () => timers.forEach((t) => clearTimeout(t));
+  // Packets parked for a clock that was too far ahead: set their retry again after a restart.
+  const resume = setTimeout(() => void applier.resumeFuture().catch(() => undefined), 5_000);
+  (resume as { unref?: () => void }).unref?.();
+  timers.push(resume);
+  const stopTimers = () => {
+    timers.forEach((t) => clearTimeout(t));
+    applier.stopFuture();
+  };
   return new CoreImpl(state.deviceId, { cfg, ext, cache, queries, applier, writer, events, manager, channels, lanes, history, summaries, stopTimers });
 }

@@ -29,11 +29,23 @@ export function encodeMessage(m: Msg): Uint8Array {
 
 const isStr = (x: unknown): x is string => typeof x === 'string';
 const isLanes = (x: unknown): x is number[] => Array.isArray(x) && x.every((n) => Number.isInteger(n) && n >= 0x80 && n <= 0xff);
+/** Sequence numbers are positive integers well inside the safe range (the authority layer allows up to 2^40). */
+const MAX_SEQ = 2 ** 40;
+const isSeqNo = (n: unknown): n is number => Number.isInteger(n) && (n as number) >= 0 && (n as number) <= MAX_SEQ;
+/**
+ * A map of author -> ranges, from the wire. Ranges must be ordered pairs inside the sequence-number bounds, and an author
+ * may not be named like a property every object inherits ("constructor", "__proto__", ...): receivers index plain objects
+ * by author, and such a key would hand them a function or a prototype in place of a list.
+ */
 const isHeld = (x: unknown): x is Held =>
   typeof x === 'object' &&
   x !== null &&
-  Object.values(x).every(
-    (iv) => Array.isArray(iv) && iv.every((p) => Array.isArray(p) && p.length === 2 && Number.isInteger(p[0]) && Number.isInteger(p[1])),
+  !Array.isArray(x) &&
+  Object.entries(x).every(
+    ([author, iv]) =>
+      !(author in Object.prototype) &&
+      Array.isArray(iv) &&
+      iv.every((p) => Array.isArray(p) && p.length === 2 && isSeqNo(p[0]) && isSeqNo(p[1]) && p[0] <= p[1]),
   );
 
 /** Parse and shape-check. Unknown `t` is reported separately so callers can ignore it (forward compatibility). */
